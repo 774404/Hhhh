@@ -1,0 +1,1260 @@
+--[[
+================================================================================
+    LOVED FILHO PAINEL — SISTEMA DE OTIMIZAÇÃO DE DESEMPENHO
+================================================================================
+    Tipo........: LocalScript (client-side, seguro)
+    Escopo......: Apenas configurações visuais/gráficas do CLIENTE LOCAL
+    Não altera..: Física, colisões, humanoides, mecânicas de jogo, ou
+                  qualquer coisa que afete outros jogadores/servidor.
+    Segurança...: Todas as ações são reversíveis e passam por validação.
+================================================================================
+]]
+
+-- ============================================================================
+-- 1) SERVIÇOS
+-- ============================================================================
+local Players            = game:GetService("Players")
+local Lighting           = game:GetService("Lighting")
+local RunService         = game:GetService("RunService")
+local TweenService       = game:GetService("TweenService")
+local UserInputService   = game:GetService("UserInputService")
+local Stats              = game:GetService("Stats")
+local Workspace          = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui    = LocalPlayer:WaitForChild("PlayerGui")
+
+-- ============================================================================
+-- 2) CONFIGURAÇÃO GLOBAL / ESTADO
+-- ============================================================================
+local State = {
+    currentPage      = "Dashboard",
+    profile          = "BALANCED",       -- ULTRA_PERFORMANCE | PERFORMANCE | BALANCED | QUALITY | CUSTOM
+    autoOptimize     = true,
+    minimized        = false,
+
+    -- Métricas (atualizadas por loop com intervalo, nunca por frame)
+    fps              = 60,
+    fpsAvg           = 60,
+    fpsHistory       = {},
+    ping             = 0,
+    memoryMB         = 0,
+    activeEffects    = 0,
+    optimizationText = "Estável",
+
+    -- Toggles individuais (true = otimização ATIVA / redução aplicada)
+    toggles = {
+        particles      = false,
+        effects        = false,
+        shadows        = false,
+        graphicsDetail = false,
+        lighting       = false,
+        postProcessing = false,
+        distantObjects = false,
+        nonGameplay    = false,
+    },
+
+    -- Cooldowns do sistema inteligente (evita loops/ajustes constantes)
+    lastAutoAdjust   = 0,
+    autoAdjustCooldown = 6, -- segundos entre ajustes automáticos
+}
+
+-- Backup das configurações originais (preenchido uma única vez)
+local OriginalSettings = {
+    captured = false,
+    lighting = {},
+    qualityLevel = nil,
+    streaming = {},
+    particleData = {},   -- [Instance] = {Rate=..., Enabled=...}
+    beamData = {},
+    trailData = {},
+    postFx = {},         -- [Instance] = Enabled original
+}
+
+-- ============================================================================
+-- 3) UTILITÁRIOS SEGUROS (validação, proteção contra erros)
+-- ============================================================================
+local Utils = {}
+
+function Utils.safeCall(fn, ...)
+    local ok, err = pcall(fn, ...)
+    if not ok then
+        warn("[LovedFilho] Erro tratado com segurança: " .. tostring(err))
+    end
+    return ok
+end
+
+function Utils.clamp(v, min, max)
+    if v < min then return min end
+    if v > max then return max end
+    return v
+end
+
+function Utils.round(n, decimals)
+    local mult = 10 ^ (decimals or 0)
+    return math.floor(n * mult + 0.5) / mult
+end
+
+function Utils.lerpColor(c1, c2, t)
+    return Color3.new(
+        c1.R + (c2.R - c1.R) * t,
+        c1.G + (c2.G - c1.G) * t,
+        c1.B + (c2.B - c1.B) * t
+    )
+end
+
+-- ============================================================================
+-- 4) TEMA VISUAL (design system — premium dark theme)
+-- ============================================================================
+local Theme = {
+    bgMain      = Color3.fromRGB(18, 19, 24),
+    bgPanel     = Color3.fromRGB(24, 26, 33),
+    bgCard      = Color3.fromRGB(30, 32, 40),
+    bgHover     = Color3.fromRGB(38, 41, 51),
+    accent      = Color3.fromRGB(88, 101, 242),
+    accentSoft  = Color3.fromRGB(64, 74, 178),
+    success     = Color3.fromRGB(87, 219, 140),
+    warning     = Color3.fromRGB(255, 186, 85),
+    danger      = Color3.fromRGB(240, 92, 92),
+    textMain    = Color3.fromRGB(235, 236, 240),
+    textDim     = Color3.fromRGB(150, 154, 166),
+    stroke      = Color3.fromRGB(45, 48, 58),
+    font        = Enum.Font.GothamMedium,
+    fontBold    = Enum.Font.GothamBold,
+    corner      = UDim.new(0, 10),
+    cornerSmall = UDim.new(0, 6),
+}
+
+-- ============================================================================
+-- 5) FÁBRICA DE ELEMENTOS DE UI (evita duplicação de código)
+-- ============================================================================
+local UIFactory = {}
+
+function UIFactory.corner(radius)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = radius or Theme.corner
+    return c
+end
+
+function UIFactory.stroke(color, thickness)
+    local s = Instance.new("UIStroke")
+    s.Color = color or Theme.stroke
+    s.Thickness = thickness or 1
+    s.Transparency = 0.4
+    return s
+end
+
+function UIFactory.padding(all)
+    local p = Instance.new("UIPadding")
+    p.PaddingTop = UDim.new(0, all)
+    p.PaddingBottom = UDim.new(0, all)
+    p.PaddingLeft = UDim.new(0, all)
+    p.PaddingRight = UDim.new(0, all)
+    return p
+end
+
+function UIFactory.frame(props)
+    local f = Instance.new("Frame")
+    f.BackgroundColor3 = props.bg or Theme.bgCard
+    f.BorderSizePixel = 0
+    f.Size = props.size or UDim2.new(1, 0, 1, 0)
+    f.Position = props.pos or UDim2.new(0, 0, 0, 0)
+    f.Name = props.name or "Frame"
+    f.ZIndex = props.zIndex or 1
+    f.Parent = props.parent
+    if props.corner ~= false then
+        UIFactory.corner(props.cornerRadius).Parent = f
+    end
+    if props.strokeOn then
+        UIFactory.stroke().Parent = f
+    end
+    return f
+end
+
+function UIFactory.label(props)
+    local l = Instance.new("TextLabel")
+    l.BackgroundTransparency = 1
+    l.Font = props.font or Theme.font
+    l.Text = props.text or ""
+    l.TextColor3 = props.color or Theme.textMain
+    l.TextSize = props.size or 14
+    l.TextXAlignment = props.align or Enum.TextXAlignment.Left
+    l.TextYAlignment = props.valign or Enum.TextYAlignment.Center
+    l.Size = props.uiSize or UDim2.new(1, 0, 1, 0)
+    l.Position = props.pos or UDim2.new(0, 0, 0, 0)
+    l.Name = props.name or "Label"
+    l.ZIndex = props.zIndex or 1
+    l.TextWrapped = props.wrap or false
+    l.Parent = props.parent
+    return l
+end
+
+function UIFactory.button(props)
+    local b = Instance.new("TextButton")
+    b.BackgroundColor3 = props.bg or Theme.bgHover
+    b.AutoButtonColor = false
+    b.BorderSizePixel = 0
+    b.Font = Theme.fontBold
+    b.Text = props.text or "Botão"
+    b.TextColor3 = props.color or Theme.textMain
+    b.TextSize = props.size or 14
+    b.Size = props.uiSize or UDim2.new(1, 0, 0, 36)
+    b.Position = props.pos or UDim2.new(0, 0, 0, 0)
+    b.Name = props.name or "Button"
+    b.ZIndex = props.zIndex or 1
+    b.Parent = props.parent
+    UIFactory.corner(props.cornerRadius).Parent = b
+
+    -- Hover/click feedback (leve, sem custo de performance)
+    local baseColor = b.BackgroundColor3
+    b.MouseEnter:Connect(function()
+        TweenService:Create(b, TweenInfo.new(0.12), {BackgroundColor3 = Theme.accentSoft}):Play()
+    end)
+    b.MouseLeave:Connect(function()
+        TweenService:Create(b, TweenInfo.new(0.12), {BackgroundColor3 = baseColor}):Play()
+    end)
+    return b
+end
+
+-- Toggle switch reutilizável (retorna objeto com :Set(bool) e evento onChange)
+function UIFactory.toggleSwitch(parent, initial, onChange)
+    local track = Instance.new("Frame")
+    track.Size = UDim2.new(0, 44, 0, 24)
+    track.BackgroundColor3 = initial and Theme.accent or Theme.stroke
+    track.BorderSizePixel = 0
+    track.Parent = parent
+    UIFactory.corner(UDim.new(1, 0)).Parent = track
+
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.new(0, 18, 0, 18)
+    knob.Position = initial and UDim2.new(1, -21, 0.5, -9) or UDim2.new(0, 3, 0.5, -9)
+    knob.BackgroundColor3 = Color3.new(1, 1, 1)
+    knob.BorderSizePixel = 0
+    knob.Parent = track
+    UIFactory.corner(UDim.new(1, 0)).Parent = knob
+
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, 0, 1, 0)
+    btn.BackgroundTransparency = 1
+    btn.Text = ""
+    btn.Parent = track
+
+    local state = initial
+    local obj = {}
+
+    local function apply(animated)
+        local goalPos = state and UDim2.new(1, -21, 0.5, -9) or UDim2.new(0, 3, 0.5, -9)
+        local goalColor = state and Theme.accent or Theme.stroke
+        if animated then
+            TweenService:Create(knob, TweenInfo.new(0.15, Enum.EasingStyle.Quad), {Position = goalPos}):Play()
+            TweenService:Create(track, TweenInfo.new(0.15, Enum.EasingStyle.Quad), {BackgroundColor3 = goalColor}):Play()
+        else
+            knob.Position = goalPos
+            track.BackgroundColor3 = goalColor
+        end
+    end
+
+    btn.MouseButton1Click:Connect(function()
+        state = not state
+        apply(true)
+        if onChange then Utils.safeCall(onChange, state) end
+    end)
+
+    function obj:Set(v, silent)
+        state = v
+        apply(true)
+        if not silent and onChange then Utils.safeCall(onChange, state) end
+    end
+    function obj:Get()
+        return state
+    end
+
+    return obj
+end
+
+-- Barra de status circular/linear simples (indicador visual)
+function UIFactory.statusDot(parent, color)
+    local dot = Instance.new("Frame")
+    dot.Size = UDim2.new(0, 8, 0, 8)
+    dot.BackgroundColor3 = color or Theme.success
+    dot.BorderSizePixel = 0
+    dot.Parent = parent
+    UIFactory.corner(UDim.new(1, 0)).Parent = dot
+    return dot
+end
+
+-- ============================================================================
+-- 6) CONSTRUÇÃO DA GUI PRINCIPAL (ScreenGui + estrutura base)
+-- ============================================================================
+-- Remove instância anterior, se existir, para evitar duplicação/leak
+local existing = PlayerGui:FindFirstChild("LovedFilhoPainel")
+if existing then existing:Destroy() end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "LovedFilhoPainel"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.IgnoreGuiInset = true
+ScreenGui.DisplayOrder = 100
+ScreenGui.Parent = PlayerGui
+
+-- Container principal (responsivo via UIScale + AnchorPoint central)
+local MainFrame = UIFactory.frame({
+    parent = ScreenGui,
+    name = "MainFrame",
+    bg = Theme.bgMain,
+    size = UDim2.new(0, 760, 0, 480),
+    pos = UDim2.new(0.5, -380, 0.5, -240),
+    cornerRadius = UDim.new(0, 14),
+})
+MainFrame.AnchorPoint = Vector2.new(0, 0)
+MainFrame.ClipsDescendants = true
+UIFactory.stroke(Theme.stroke, 1).Parent = MainFrame
+
+-- Escala responsiva simples para telas menores (mobile / resoluções baixas)
+local UIScaleObj = Instance.new("UIScale")
+UIScaleObj.Parent = MainFrame
+local function updateResponsiveScale()
+    local viewport = ScreenGui.AbsoluteSize
+    local scale = 1
+    if viewport.X < 820 then
+        scale = math.max(0.6, viewport.X / 820)
+    end
+    UIScaleObj.Scale = scale
+end
+ScreenGui:GetPropertyChangedSignal("AbsoluteSize"):Connect(updateResponsiveScale)
+updateResponsiveScale()
+
+-- Sombra suave sob o painel (puramente estética, custo mínimo)
+local Shadow = Instance.new("ImageLabel")
+Shadow.Image = "rbxassetid://1316045217"
+Shadow.ImageColor3 = Color3.new(0, 0, 0)
+Shadow.ImageTransparency = 0.5
+Shadow.ScaleType = Enum.ScaleType.Slice
+Shadow.SliceCenter = Rect.new(10, 10, 118, 118)
+Shadow.Size = UDim2.new(1, 40, 1, 40)
+Shadow.Position = UDim2.new(0, -20, 0, -10)
+Shadow.BackgroundTransparency = 1
+Shadow.ZIndex = 0
+Shadow.Parent = MainFrame
+
+-- ---- Barra superior (título + minimizar) ----
+local TopBar = UIFactory.frame({
+    parent = MainFrame, name = "TopBar", bg = Theme.bgPanel,
+    size = UDim2.new(1, 0, 0, 44), corner = false,
+})
+UIFactory.label({
+    parent = TopBar, text = "⚡ Loved Filho Painel — Otimização",
+    font = Theme.fontBold, size = 15, color = Theme.textMain,
+    uiSize = UDim2.new(1, -100, 1, 0), pos = UDim2.new(0, 16, 0, 0),
+})
+
+local MinimizeBtn = UIFactory.button({
+    parent = TopBar, text = "—", uiSize = UDim2.new(0, 32, 0, 28),
+    pos = UDim2.new(1, -84, 0.5, -14), bg = Theme.bgHover, cornerRadius = UDim.new(0, 6),
+})
+local CloseBtn = UIFactory.button({
+    parent = TopBar, text = "✕", uiSize = UDim2.new(0, 32, 0, 28),
+    pos = UDim2.new(1, -42, 0.5, -14), bg = Theme.bgHover, cornerRadius = UDim.new(0, 6),
+})
+
+-- ---- Sidebar (menu lateral com categorias) ----
+local Sidebar = UIFactory.frame({
+    parent = MainFrame, name = "Sidebar", bg = Theme.bgPanel,
+    size = UDim2.new(0, 170, 1, -44), pos = UDim2.new(0, 0, 0, 44), corner = false,
+})
+
+local pages = {"Dashboard", "FPS Boost", "Gráficos", "Memória", "Rede", "Avançado", "Configurações"}
+local pageIcons = {
+    ["Dashboard"] = "📊", ["FPS Boost"] = "🚀", ["Gráficos"] = "🖼️",
+    ["Memória"] = "🧠", ["Rede"] = "🌐", ["Avançado"] = "⚙️", ["Configurações"] = "🔧",
+}
+local navButtons = {}
+
+local NavList = Instance.new("UIListLayout")
+NavList.Padding = UDim.new(0, 4)
+NavList.Parent = Sidebar
+local navPad = UIFactory.padding(10)
+navPad.Parent = Sidebar
+
+for i, pageName in ipairs(pages) do
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, 0, 0, 38)
+    btn.BackgroundColor3 = pageName == State.currentPage and Theme.accent or Theme.bgPanel
+    btn.AutoButtonColor = false
+    btn.BorderSizePixel = 0
+    btn.Font = Theme.font
+    btn.Text = "   " .. pageIcons[pageName] .. "   " .. pageName
+    btn.TextXAlignment = Enum.TextXAlignment.Left
+    btn.TextColor3 = Theme.textMain
+    btn.TextSize = 13
+    btn.LayoutOrder = i
+    btn.Parent = Sidebar
+    UIFactory.corner(UDim.new(0, 8)).Parent = btn
+    navButtons[pageName] = btn
+end
+
+-- ---- Área de conteúdo (páginas) ----
+local Content = UIFactory.frame({
+    parent = MainFrame, name = "Content", bg = Theme.bgMain,
+    size = UDim2.new(1, -170, 1, -44), pos = UDim2.new(0, 170, 0, 44), corner = false,
+})
+local ContentPadding = UIFactory.padding(18)
+ContentPadding.Parent = Content
+
+local pageFrames = {}
+for _, pageName in ipairs(pages) do
+    local pf = Instance.new("ScrollingFrame")
+    pf.Name = pageName .. "Page"
+    pf.Size = UDim2.new(1, 0, 1, 0)
+    pf.BackgroundTransparency = 1
+    pf.BorderSizePixel = 0
+    pf.ScrollBarThickness = 4
+    pf.ScrollBarImageColor3 = Theme.accent
+    pf.CanvasSize = UDim2.new(0, 0, 0, 0)
+    pf.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    pf.Visible = pageName == State.currentPage
+    pf.Parent = Content
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 14)
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Parent = pf
+    pageFrames[pageName] = pf
+end
+
+-- ============================================================================
+-- 7) SISTEMA DE NOTIFICAÇÕES INTERNO
+-- ============================================================================
+local NotifyContainer = Instance.new("Frame")
+NotifyContainer.Name = "Notifications"
+NotifyContainer.BackgroundTransparency = 1
+NotifyContainer.Size = UDim2.new(0, 260, 1, -20)
+NotifyContainer.Position = UDim2.new(1, -270, 0, 54)
+NotifyContainer.Parent = MainFrame
+local notifyLayout = Instance.new("UIListLayout")
+notifyLayout.Padding = UDim.new(0, 8)
+notifyLayout.VerticalAlignment = Enum.VerticalAlignment.Top
+notifyLayout.Parent = NotifyContainer
+
+local Notifications = {}
+function Notifications.push(text, kind)
+    local colorMap = {info = Theme.accent, success = Theme.success, warning = Theme.warning, danger = Theme.danger}
+    local card = UIFactory.frame({
+        parent = NotifyContainer, bg = Theme.bgCard, size = UDim2.new(1, 0, 0, 44),
+        cornerRadius = UDim.new(0, 8), strokeOn = true, zIndex = 50,
+    })
+    card.BackgroundTransparency = 1
+    local bar = UIFactory.frame({
+        parent = card, bg = colorMap[kind] or Theme.accent, size = UDim2.new(0, 3, 1, 0),
+        corner = false, zIndex = 51,
+    })
+    local lbl = UIFactory.label({
+        parent = card, text = text, size = 12, wrap = true, zIndex = 51,
+        uiSize = UDim2.new(1, -16, 1, -8), pos = UDim2.new(0, 10, 0, 4),
+    })
+    -- Fade in
+    for _, child in ipairs(card:GetDescendants()) do
+        if child:IsA("TextLabel") then child.TextTransparency = 1 end
+        if child:IsA("Frame") and child ~= card then child.BackgroundTransparency = 1 end
+    end
+    TweenService:Create(card, TweenInfo.new(0.2), {BackgroundTransparency = 0}):Play()
+    TweenService:Create(lbl, TweenInfo.new(0.2), {TextTransparency = 0}):Play()
+
+    task.delay(3.2, function()
+        if card and card.Parent then
+            local tw = TweenService:Create(card, TweenInfo.new(0.25), {BackgroundTransparency = 1})
+            tw:Play()
+            TweenService:Create(lbl, TweenInfo.new(0.25), {TextTransparency = 1}):Play()
+            tw.Completed:Connect(function()
+                if card then card:Destroy() end
+            end)
+        end
+    end)
+end
+
+-- ============================================================================
+-- 8) MONITOR DE DESEMPENHO (intervalo, NUNCA a cada frame)
+-- ============================================================================
+local PerfMonitor = {}
+PerfMonitor.onSecondTick = function() end
+do
+    local frameCount = 0
+    local lastSecond = os.clock()
+
+    RunService.RenderStepped:Connect(function()
+        frameCount += 1
+        local now = os.clock()
+        if now - lastSecond >= 1 then
+            State.fps = frameCount
+            frameCount = 0
+            lastSecond = now
+
+            table.insert(State.fpsHistory, State.fps)
+            if #State.fpsHistory > 12 then
+                table.remove(State.fpsHistory, 1)
+            end
+            local sum = 0
+            for _, v in ipairs(State.fpsHistory) do sum += v end
+            State.fpsAvg = Utils.round(sum / #State.fpsHistory, 1)
+
+            PerfMonitor.onSecondTick()
+        end
+    end)
+end
+
+local function refreshPing()
+    local ok, pingStat = pcall(function()
+        return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+    end)
+    if ok and pingStat then
+        State.ping = Utils.round(pingStat, 0)
+    end
+end
+
+local function refreshMemory()
+    local ok, val = pcall(function()
+        return Stats:GetTotalMemoryUsageMb()
+    end)
+    if ok and val then
+        State.memoryMB = Utils.round(val, 1)
+    end
+end
+
+local function countActiveEffects()
+    local count = 0
+    for _, inst in ipairs(Workspace:GetDescendants()) do
+        if (inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam") or inst:IsA("Fire") or inst:IsA("Smoke")) then
+            if inst.Enabled ~= false then
+                count += 1
+            end
+        end
+    end
+    State.activeEffects = count
+end
+
+-- ============================================================================
+-- 9) MÓDULO DE OTIMIZAÇÃO GRÁFICA (todas as ações são client-side e reversíveis)
+-- ============================================================================
+local Optimizer = {}
+
+function Optimizer.captureOriginal()
+    if OriginalSettings.captured then return end
+
+    OriginalSettings.qualityLevel = Utils.safeCall(function()
+        return UserSettings():GetService("UserGameSettings").SavedQualityLevel
+    end)
+    local qualityOk, qualityValue = pcall(function()
+        return UserSettings():GetService("UserGameSettings").SavedQualityLevel
+    end)
+    if qualityOk then OriginalSettings.qualityLevel = qualityValue end
+
+    OriginalSettings.streaming = {
+        TargetRadius = Workspace.StreamingTargetRadius,
+        MinRadius = Workspace.StreamingMinRadius,
+    }
+
+    OriginalSettings.lighting = {
+        GlobalShadows   = Lighting.GlobalShadows,
+        Technology      = Lighting.Technology,
+        FogEnd          = Lighting.FogEnd,
+        FogStart        = Lighting.FogStart,
+        Brightness      = Lighting.Brightness,
+    }
+
+    for _, inst in ipairs(Workspace:GetDescendants()) do
+        Optimizer.registerInstance(inst)
+    end
+
+    -- Efeitos de pós-processamento dentro de Lighting
+    for _, inst in ipairs(Lighting:GetChildren()) do
+        if inst:IsA("PostEffect") then
+            OriginalSettings.postFx[inst] = inst.Enabled
+        end
+    end
+
+    OriginalSettings.captured = true
+end
+
+-- Registra um novo objeto (chamado no capture inicial; jogos com streaming
+-- podem carregar objetos depois — por segurança, novos objetos não são
+-- forçadamente alterados a menos que uma otimização esteja ativa no momento)
+function Optimizer.registerInstance(inst)
+    if inst:IsA("ParticleEmitter") or inst:IsA("Fire") or inst:IsA("Smoke") then
+        OriginalSettings.particleData[inst] = {Enabled = inst.Enabled}
+    elseif inst:IsA("Beam") then
+        OriginalSettings.beamData[inst] = {Enabled = inst.Enabled}
+    elseif inst:IsA("Trail") then
+        OriginalSettings.trailData[inst] = {Enabled = inst.Enabled}
+    end
+end
+
+-- Escuta novos objetos adicionados ao workspace para manter compatibilidade
+-- (throttled — não processa nada pesado a cada instância)
+Workspace.DescendantAdded:Connect(function(inst)
+    Utils.safeCall(Optimizer.registerInstance, inst)
+end)
+
+-- ---- Ações individuais de otimização (cada uma independente e reversível) ----
+
+function Optimizer.setParticles(reduce)
+    for inst, data in pairs(OriginalSettings.particleData) do
+        if inst and inst.Parent then
+            Utils.safeCall(function()
+                inst.Enabled = reduce and false or data.Enabled
+            end)
+        end
+    end
+    State.toggles.particles = reduce
+end
+
+function Optimizer.setEffects(reduce)
+    for inst, data in pairs(OriginalSettings.beamData) do
+        if inst and inst.Parent then
+            Utils.safeCall(function() inst.Enabled = reduce and false or data.Enabled end)
+        end
+    end
+    for inst, data in pairs(OriginalSettings.trailData) do
+        if inst and inst.Parent then
+            Utils.safeCall(function() inst.Enabled = reduce and false or data.Enabled end)
+        end
+    end
+    State.toggles.effects = reduce
+end
+
+function Optimizer.setShadows(reduce)
+    Utils.safeCall(function()
+        Lighting.GlobalShadows = not reduce
+    end)
+    State.toggles.shadows = reduce
+end
+
+function Optimizer.setGraphicsDetail(reduce)
+    -- Ajusta o nível de qualidade salvo do cliente (API oficial do Roblox)
+    Utils.safeCall(function()
+        local userSettings = UserSettings():GetService("UserGameSettings")
+        if reduce then
+            userSettings.SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel1
+        else
+            userSettings.SavedQualityLevel = OriginalSettings.qualityLevel or Enum.SavedQualitySetting.Automatic
+        end
+    end)
+    State.toggles.graphicsDetail = reduce
+end
+
+function Optimizer.setLighting(reduce)
+    Utils.safeCall(function()
+        if reduce then
+            Lighting.Technology = Enum.Technology.Compatibility
+            Lighting.Brightness = math.min(OriginalSettings.lighting.Brightness, 2)
+        else
+            Lighting.Technology = OriginalSettings.lighting.Technology
+            Lighting.Brightness = OriginalSettings.lighting.Brightness
+        end
+    end)
+    State.toggles.lighting = reduce
+end
+
+function Optimizer.setPostProcessing(reduce)
+    for inst, originalEnabled in pairs(OriginalSettings.postFx) do
+        if inst and inst.Parent then
+            Utils.safeCall(function()
+                inst.Enabled = reduce and false or originalEnabled
+            end)
+        end
+    end
+    State.toggles.postProcessing = reduce
+end
+
+function Optimizer.setDistantObjects(reduce)
+    -- Reduz o raio de streaming para diminuir carga de objetos distantes
+    Utils.safeCall(function()
+        if reduce then
+            Workspace.StreamingTargetRadius = 128
+            Workspace.StreamingMinRadius = 64
+        else
+            Workspace.StreamingTargetRadius = OriginalSettings.streaming.TargetRadius
+            Workspace.StreamingMinRadius = OriginalSettings.streaming.MinRadius
+        end
+    end)
+    Utils.safeCall(function()
+        if reduce then
+            Lighting.FogEnd = math.min(OriginalSettings.lighting.FogEnd, 400)
+        else
+            Lighting.FogEnd = OriginalSettings.lighting.FogEnd
+        end
+    end)
+    State.toggles.distantObjects = reduce
+end
+
+function Optimizer.setNonGameplay(reduce)
+    -- Convenção segura: apenas objetos explicitamente marcados pelo criador
+    -- do jogo com o atributo "NonEssential" são ocultados. Isso evita
+    -- qualquer risco de esconder elementos importantes de gameplay.
+    Utils.safeCall(function()
+        for _, inst in ipairs(Workspace:GetDescendants()) do
+            if inst:GetAttribute("NonEssential") == true and inst:IsA("BasePart") then
+                if reduce then
+                    inst:SetAttribute("_LFOriginalTransparency", inst.Transparency)
+                    inst.Transparency = 1
+                else
+                    local orig = inst:GetAttribute("_LFOriginalTransparency")
+                    if orig ~= nil then inst.Transparency = orig end
+                end
+            end
+        end
+    end)
+    State.toggles.nonGameplay = reduce
+end
+
+function Optimizer.restoreAll()
+    Optimizer.setParticles(false)
+    Optimizer.setEffects(false)
+    Optimizer.setShadows(false)
+    Optimizer.setGraphicsDetail(false)
+    Optimizer.setLighting(false)
+    Optimizer.setPostProcessing(false)
+    Optimizer.setDistantObjects(false)
+    Optimizer.setNonGameplay(false)
+end
+
+-- ---- Presets ----
+local Presets = {
+    ULTRA_PERFORMANCE = {particles=true, effects=true, shadows=true, graphicsDetail=true, lighting=true, postProcessing=true, distantObjects=true, nonGameplay=true},
+    PERFORMANCE       = {particles=true, effects=true, shadows=true, graphicsDetail=true, lighting=false, postProcessing=true, distantObjects=true, nonGameplay=false},
+    BALANCED          = {particles=true, effects=false, shadows=false, graphicsDetail=false, lighting=false, postProcessing=true, distantObjects=false, nonGameplay=false},
+    QUALITY           = {particles=false, effects=false, shadows=false, graphicsDetail=false, lighting=false, postProcessing=false, distantObjects=false, nonGameplay=false},
+}
+
+local toggleSetters = {
+    particles = Optimizer.setParticles,
+    effects = Optimizer.setEffects,
+    shadows = Optimizer.setShadows,
+    graphicsDetail = Optimizer.setGraphicsDetail,
+    lighting = Optimizer.setLighting,
+    postProcessing = Optimizer.setPostProcessing,
+    distantObjects = Optimizer.setDistantObjects,
+    nonGameplay = Optimizer.setNonGameplay,
+}
+
+-- Referência preenchida depois que a UI dos toggles é criada (seção 11)
+local toggleSwitchRefs = {}
+
+function Optimizer.applyPreset(name)
+    local preset = Presets[name]
+    if not preset then
+        State.profile = "CUSTOM"
+        return
+    end
+    for key, value in pairs(preset) do
+        toggleSetters[key](value)
+        if toggleSwitchRefs[key] then
+            toggleSwitchRefs[key]:Set(value, true)
+        end
+    end
+    State.profile = name
+end
+
+-- ============================================================================
+-- 10) OTIMIZAÇÃO AUTOMÁTICA / INTELIGENTE (com cooldown anti-loop)
+-- ============================================================================
+local AutoOptimizer = {}
+
+function AutoOptimizer.evaluate()
+    if not State.autoOptimize then return end
+
+    local now = os.clock()
+    if now - State.lastAutoAdjust < State.autoAdjustCooldown then
+        return -- respeita cooldown, evita ajustes constantes
+    end
+
+    local avg = State.fpsAvg
+    local last = State.fpsHistory[#State.fpsHistory] or avg
+
+    if avg < 30 then
+        -- FPS baixo: reduzir efeitos gradualmente (um passo por vez)
+        if not State.toggles.effects then
+            Optimizer.setEffects(true)
+            if toggleSwitchRefs.effects then toggleSwitchRefs.effects:Set(true, true) end
+            State.optimizationText = "Reduzindo efeitos (FPS baixo)"
+            Notifications.push("⚡ Otimização aplicada: efeitos reduzidos", "warning")
+        elseif not State.toggles.shadows then
+            Optimizer.setShadows(true)
+            if toggleSwitchRefs.shadows then toggleSwitchRefs.shadows:Set(true, true) end
+            State.optimizationText = "Reduzindo sombras (FPS baixo)"
+            Notifications.push("⚡ Otimização aplicada: sombras reduzidas", "warning")
+        elseif not State.toggles.postProcessing then
+            Optimizer.setPostProcessing(true)
+            if toggleSwitchRefs.postProcessing then toggleSwitchRefs.postProcessing:Set(true, true) end
+            State.optimizationText = "Reduzindo pós-processamento"
+            Notifications.push("⚡ Otimização aplicada: pós-processamento reduzido", "warning")
+        else
+            State.optimizationText = "Otimização máxima já aplicada"
+        end
+        State.lastAutoAdjust = now
+
+    elseif avg < 45 and (avg - last) < -8 then
+        -- Queda repentina detectada: aplicar otimização temporária leve
+        if not State.toggles.particles then
+            Optimizer.setParticles(true)
+            if toggleSwitchRefs.particles then toggleSwitchRefs.particles:Set(true, true) end
+            State.optimizationText = "Queda repentina detectada — ajuste temporário"
+            Notifications.push("⚠️ Queda de FPS detectada, ajustando partículas", "warning")
+        end
+        State.lastAutoAdjust = now
+
+    elseif avg >= 55 then
+        -- FPS estável e alto: não fica revertendo toggles manuais do usuário
+        -- constantemente. Apenas atualiza texto de status.
+        State.optimizationText = "Estável"
+    else
+        State.optimizationText = "Monitorando"
+    end
+end
+
+-- ============================================================================
+-- 11) CONSTRUÇÃO DAS PÁGINAS
+-- ============================================================================
+
+-- ---- Helper: cria um "card" de métrica para o Dashboard ----
+local function createMetricCard(parent, order, title, initialValue)
+    local card = UIFactory.frame({
+        parent = parent, bg = Theme.bgCard, size = UDim2.new(0.485, 0, 0, 78),
+        cornerRadius = UDim.new(0, 10), strokeOn = true,
+    })
+    card.LayoutOrder = order
+    UIFactory.padding(12).Parent = card
+    UIFactory.label({parent = card, text = title, size = 12, color = Theme.textDim, uiSize = UDim2.new(1,0,0,16)})
+    local valueLabel = UIFactory.label({
+        parent = card, text = initialValue, font = Theme.fontBold, size = 22,
+        pos = UDim2.new(0, 0, 0, 20), uiSize = UDim2.new(1, 0, 0, 30),
+    })
+    return card, valueLabel
+end
+
+-- ================= DASHBOARD =================
+do
+    local page = pageFrames["Dashboard"]
+
+    UIFactory.label({
+        parent = page, text = "Dashboard", font = Theme.fontBold, size = 20,
+        uiSize = UDim2.new(1, 0, 0, 28), layoutOrder = 0,
+    }).LayoutOrder = 0
+
+    local grid = Instance.new("Frame")
+    grid.Size = UDim2.new(1, 0, 0, 176)
+    grid.BackgroundTransparency = 1
+    grid.LayoutOrder = 1
+    grid.Parent = page
+    local gridLayout = Instance.new("UIGridLayout")
+    gridLayout.CellPadding = UDim2.new(0.03, 0, 0, 10)
+    gridLayout.CellSize = UDim2.new(0.485, 0, 0, 78)
+    gridLayout.Parent = grid
+
+    local _, fpsVal = createMetricCard(grid, 1, "FPS Atual", "60")
+    local _, fpsAvgVal = createMetricCard(grid, 2, "FPS Médio (12s)", "60")
+    local _, pingVal = createMetricCard(grid, 3, "Ping", "0 ms")
+    local _, memVal = createMetricCard(grid, 4, "Memória Estimada", "0 MB")
+
+    local statusCard = UIFactory.frame({
+        parent = page, bg = Theme.bgCard, size = UDim2.new(1, 0, 0, 90),
+        cornerRadius = UDim.new(0, 10), strokeOn = true, layoutOrder = 2,
+    })
+    statusCard.LayoutOrder = 2
+    UIFactory.padding(14).Parent = statusCard
+    local dot = UIFactory.statusDot(statusCard, Theme.success)
+    dot.Position = UDim2.new(0, 0, 0, 3)
+    local statusTitle = UIFactory.label({
+        parent = statusCard, text = "Estado da Otimização: Estável", font = Theme.fontBold,
+        size = 14, pos = UDim2.new(0, 18, 0, -3), uiSize = UDim2.new(1, -18, 0, 20),
+    })
+    local statusSub = UIFactory.label({
+        parent = statusCard, text = "Qualidade gráfica: Balanceada   •   Efeitos ativos: 0",
+        size = 12, color = Theme.textDim, pos = UDim2.new(0, 0, 0, 22), uiSize = UDim2.new(1, 0, 0, 18),
+    })
+
+    local autoBtn = UIFactory.button({
+        parent = statusCard, text = "🚀 OTIMIZAÇÃO AUTOMÁTICA: ATIVADA",
+        uiSize = UDim2.new(1, 0, 0, 34), pos = UDim2.new(0, 0, 0, 48),
+        bg = Theme.accent, cornerRadius = UDim.new(0, 8),
+    })
+    autoBtn.MouseButton1Click:Connect(function()
+        State.autoOptimize = not State.autoOptimize
+        autoBtn.Text = State.autoOptimize and "🚀 OTIMIZAÇÃO AUTOMÁTICA: ATIVADA" or "⏸ OTIMIZAÇÃO AUTOMÁTICA: PAUSADA"
+        Notifications.push(State.autoOptimize and "🚀 Otimização automática ativada" or "⏸ Otimização automática pausada", "info")
+    end)
+
+    PerfMonitor.dashboardRefs = {
+        fpsVal = fpsVal, fpsAvgVal = fpsAvgVal, pingVal = pingVal, memVal = memVal,
+        statusTitle = statusTitle, statusSub = statusSub, dot = dot,
+    }
+end
+
+-- ================= FPS BOOST =================
+do
+    local page = pageFrames["FPS Boost"]
+    UIFactory.label({parent = page, text = "FPS Boost", font = Theme.fontBold, size = 20, uiSize = UDim2.new(1,0,0,28)}).LayoutOrder = 0
+
+    -- Perfis rápidos
+    local profileRow = Instance.new("Frame")
+    profileRow.Size = UDim2.new(1, 0, 0, 38)
+    profileRow.BackgroundTransparency = 1
+    profileRow.LayoutOrder = 1
+    profileRow.Parent = page
+    local profLayout = Instance.new("UIListLayout")
+    profLayout.FillDirection = Enum.FillDirection.Horizontal
+    profLayout.Padding = UDim.new(0, 8)
+    profLayout.Parent = profileRow
+
+    for i, name in ipairs({"PERFORMANCE", "BALANCED", "QUALITY"}) do
+        local b = UIFactory.button({
+            parent = profileRow, text = name, uiSize = UDim2.new(0, 150, 1, 0),
+            bg = name == "BALANCED" and Theme.accent or Theme.bgHover, cornerRadius = UDim.new(0, 8),
+        })
+        b.MouseButton1Click:Connect(function()
+            Optimizer.applyPreset(name)
+            Notifications.push("🎮 Perfil " .. name .. " ativado", "success")
+        end)
+    end
+
+    -- Lista de toggles individuais
+    local toggleDefs = {
+        {key = "particles", label = "Reduzir Partículas", desc = "Diminui a quantidade de partículas renderizadas"},
+        {key = "effects", label = "Reduzir Efeitos Visuais", desc = "Desativa beams e trails não essenciais"},
+        {key = "shadows", label = "Desativar Sombras Pesadas", desc = "Remove sombras globais quando possível"},
+        {key = "graphicsDetail", label = "Reduzir Detalhes Gráficos", desc = "Ajusta o nível de qualidade do cliente"},
+        {key = "lighting", label = "Otimizar Iluminação", desc = "Usa tecnologia de iluminação mais leve"},
+        {key = "postProcessing", label = "Reduzir Pós-Processamento", desc = "Desativa blur, bloom, color correction"},
+        {key = "distantObjects", label = "Otimizar Objetos Distantes", desc = "Reduz raio de streaming e distância de neblina"},
+        {key = "nonGameplay", label = "Ocultar Elementos Decorativos", desc = "Apenas objetos marcados como não essenciais"},
+    }
+
+    for i, def in ipairs(toggleDefs) do
+        local row = UIFactory.frame({
+            parent = page, bg = Theme.bgCard, size = UDim2.new(1, 0, 0, 56),
+            cornerRadius = UDim.new(0, 8), strokeOn = true,
+        })
+        row.LayoutOrder = i + 1
+        UIFactory.padding(12).Parent = row
+        UIFactory.label({
+            parent = row, text = def.label, font = Theme.fontBold, size = 13,
+            uiSize = UDim2.new(1, -60, 0, 18),
+        })
+        UIFactory.label({
+            parent = row, text = def.desc, size = 11, color = Theme.textDim,
+            pos = UDim2.new(0, 0, 0, 18), uiSize = UDim2.new(1, -60, 0, 16),
+        })
+        local switchHolder = Instance.new("Frame")
+        switchHolder.Size = UDim2.new(0, 44, 0, 24)
+        switchHolder.Position = UDim2.new(1, -44, 0.5, -12)
+        switchHolder.BackgroundTransparency = 1
+        switchHolder.Parent = row
+
+        local switch = UIFactory.toggleSwitch(switchHolder, State.toggles[def.key], function(v)
+            toggleSetters[def.key](v)
+            State.profile = "CUSTOM"
+            Notifications.push((v and "⚡ " or "↩️ ") .. def.label .. (v and " ativado" or " desativado"), "info")
+        end)
+        toggleSwitchRefs[def.key] = switch
+    end
+
+    -- Aplicar automaticamente conforme desempenho (liga o AutoOptimizer)
+    local autoRow = UIFactory.frame({
+        parent = page, bg = Theme.bgCard, size = UDim2.new(1, 0, 0, 56),
+        cornerRadius = UDim.new(0, 8), strokeOn = true,
+    })
+    autoRow.LayoutOrder = #toggleDefs + 2
+    UIFactory.padding(12).Parent = autoRow
+    UIFactory.label({parent = autoRow, text = "Aplicar Automaticamente Conforme Desempenho", font = Theme.fontBold, size = 13, uiSize = UDim2.new(1,-60,0,18)})
+    UIFactory.label({parent = autoRow, text = "Sistema inteligente com cooldown anti-loop", size = 11, color = Theme.textDim, pos = UDim2.new(0,0,0,18), uiSize = UDim2.new(1,-60,0,16)})
+    local autoHolder = Instance.new("Frame")
+    autoHolder.Size = UDim2.new(0, 44, 0, 24)
+    autoHolder.Position = UDim2.new(1, -44, 0.5, -12)
+    autoHolder.BackgroundTransparency = 1
+    autoHolder.Parent = autoRow
+    UIFactory.toggleSwitch(autoHolder, State.autoOptimize, function(v)
+        State.autoOptimize = v
+    end)
+end
+
+-- ================= GRÁFICOS / MEMÓRIA / REDE (páginas informativas + ações) =================
+local function buildSimpleInfoPage(pageName, title, rows)
+    local page = pageFrames[pageName]
+    UIFactory.label({parent = page, text = title, font = Theme.fontBold, size = 20, uiSize = UDim2.new(1,0,0,28)}).LayoutOrder = 0
+    for i, row in ipairs(rows) do
+        local card = UIFactory.frame({
+            parent = page, bg = Theme.bgCard, size = UDim2.new(1, 0, 0, 50),
+            cornerRadius = UDim.new(0, 8), strokeOn = true,
+        })
+        card.LayoutOrder = i
+        UIFactory.padding(12).Parent = card
+        UIFactory.label({parent = card, text = row.label, size = 13, uiSize = UDim2.new(0.6, 0, 1, 0)})
+        UIFactory.label({
+            parent = card, text = row.value, font = Theme.fontBold, size = 13,
+            color = Theme.accent, align = Enum.TextXAlignment.Right, uiSize = UDim2.new(0.4, 0, 1, 0),
+        })
+    end
+    return page
+end
+
+buildSimpleInfoPage("Gráficos", "Gráficos", {
+    {label = "Tecnologia de Iluminação", value = "Automática"},
+    {label = "Qualidade Salva", value = "Automática"},
+    {label = "Distância de Neblina", value = "Padrão do jogo"},
+})
+
+buildSimpleInfoPage("Memória", "Memória", {
+    {label = "Uso Estimado", value = "-- MB"},
+    {label = "Objetos com Efeitos Rastreados", value = "0"},
+    {label = "Conexões de Eventos Ativas", value = "Gerenciadas automaticamente"},
+})
+
+buildSimpleInfoPage("Rede", "Rede", {
+    {label = "Ping Atual", value = "-- ms"},
+    {label = "Status da Conexão", value = "Estável"},
+})
+
+-- ================= AVANÇADO =================
+do
+    local page = pageFrames["Avançado"]
+    UIFactory.label({parent = page, text = "Avançado", font = Theme.fontBold, size = 20, uiSize = UDim2.new(1,0,0,28)}).LayoutOrder = 0
+
+    local ultraBtn = UIFactory.button({
+        parent = page, text = "⚡ APLICAR ULTRA PERFORMANCE", uiSize = UDim2.new(1, 0, 0, 40),
+        bg = Theme.danger, cornerRadius = UDim.new(0, 8),
+    })
+    ultraBtn.LayoutOrder = 1
+    ultraBtn.MouseButton1Click:Connect(function()
+        Optimizer.applyPreset("ULTRA_PERFORMANCE")
+        Notifications.push("🎮 Perfil Ultra Performance ativado", "success")
+    end)
+
+    local cooldownRow = UIFactory.frame({
+        parent = page, bg = Theme.bgCard, size = UDim2.new(1, 0, 0, 56),
+        cornerRadius = UDim.new(0, 8), strokeOn = true,
+    })
+    cooldownRow.LayoutOrder = 2
+    UIFactory.padding(12).Parent = cooldownRow
+    UIFactory.label({parent = cooldownRow, text = "Cooldown do Ajuste Automático", font = Theme.fontBold, size = 13, uiSize = UDim2.new(1,0,0,18)})
+    local cooldownLabel = UIFactory.label({parent = cooldownRow, text = State.autoAdjustCooldown .. "s entre ajustes", size = 11, color = Theme.textDim, pos = UDim2.new(0,0,0,18), uiSize = UDim2.new(1,0,0,16)})
+
+    local cooldownRowBtns = Instance.new("Frame")
+    cooldownRowBtns.Size = UDim2.new(0, 80, 0, 24)
+    cooldownRowBtns.Position = UDim2.new(1, -80, 0.5, -12)
+    cooldownRowBtns.BackgroundTransparency = 1
+    cooldownRowBtns.Parent = cooldownRow
+    local minusBtn = UIFactory.button({parent = cooldownRowBtns, text = "-", uiSize = UDim2.new(0,36,1,0), cornerRadius = UDim.new(0,6)})
+    local plusBtn = UIFactory.button({parent = cooldownRowBtns, text = "+", uiSize = UDim2.new(0,36,1,0), pos = UDim2.new(0,44,0,0), cornerRadius = UDim.new(0,6)})
+    minusBtn.MouseButton1Click:Connect(function()
+        State.autoAdjustCooldown = Utils.clamp(State.autoAdjustCooldown - 1, 2, 30)
+        cooldownLabel.Text = State.autoAdjustCooldown .. "s entre ajustes"
+    end)
+    plusBtn.MouseButton1Click:Connect(function()
+        State.autoAdjustCooldown = Utils.clamp(State.autoAdjustCooldown + 1, 2, 30)
+        cooldownLabel.Text = State.autoAdjustCooldown .. "s entre ajustes"
+    end)
+
+    UIFactory.label({
+        parent = page, text = "⚠️ Algumas opções podem não estar disponíveis dependendo do ambiente/jogo.",
+        size = 11, color = Theme.textDim, wrap = true, uiSize = UDim2.new(1, 0, 0, 32),
+    }).LayoutOrder = 3
+end
+
+-- ================= CONFIGURAÇÕES (restauração / backup) =================
+do
+    local page = pageFrames["Configurações"]
+    UIFactory.label({parent = page, text = "Configurações", font = Theme.fontBold, size = 20, uiSize = UDim2.new(1,0,0,28)}).LayoutOrder = 0
+
+    local restoreBtn = UIFactory.button({
+        parent = page, text = "🔄 RESTAURAR CONFIGURAÇÕES ORIGINAIS", uiSize = UDim2.new(1, 0, 0, 40),
+        bg = Theme.bgHover, cornerRadius = UDim.new(0, 8),
+    })
+    restoreBtn.LayoutOrder = 1
+
+    -- Modal de confirmação (overlay simples dentro do MainFrame)
+    local overlay = UIFactory.frame({
+        parent = MainFrame, bg = Color3.new(0,0,0), size = UDim2.new(1,0,1,0),
+        pos = UDim2.new(0,0,0,0), corner = false, zIndex = 90,
+    })
+    overlay.BackgroundTransparency = 0.5
+    overlay.Visible = false
+
+    local confirmBox = UIFactory.frame({
+        parent = overlay, bg = Theme.bgCard, size = UDim2.new(0, 320, 0, 150),
+        pos = UDim2.new(0.5, -160, 0.5, -75), cornerRadius = UDim.new(0, 10),
+        strokeOn = true, zIndex = 91,
+    })
+    UIFactory.padding(16).Parent = confirmBox
+    UIFactory.label({
+        parent = confirmBox, text = "Restaurar todas as configurações originais?",
+        font = Theme.fontBold, size = 14, wrap = true, uiSize = UDim2.new(1, 0, 0, 46), zIndex = 92,
+    })
+    UIFactory.label({
+        parent = confirmBox, text = "Essa ação reverte todas as otimizações aplicadas.",
+        size = 11, color = Theme.textDim, wrap = true, pos = UDim2.new(0,0,0,44),
+        uiSize = UDim2.new(1, 0, 0, 30), zIndex = 92,
+    })
+    local confirmRow = Instance.new("Frame")
+    confirmRow.Size = UDim2.new(1, 0, 0, 34)
+    confirmRow.Position = UDim2.new(0, 0, 1, -34)
+    confirmRow.BackgroundTransparency = 1
+    confirmRow.Parent = confirmBox
+    local cLayout = Instance.new("UIListLayout")
+    cLayout.FillDirection = Enum.FillDirection.Horizontal
+    cLayout.Padding = UDim.new(0, 8)
+    cLayout.Parent = confirmRow
+
+    local cancelBtn = UIFactory.button({parent = confirmRow, text = "Cancelar", uiSize = UDim2.new(0, 140, 1, 0), bg = Theme.bgHover, cornerRadius = UDim.new(0,6), zIndex = 92})
+    local confirmBtn = UIFactory.button({parent = confirmRow, text = "Confirmar", uiSize = UDim2.new(0, 140, 1, 0), bg = Theme.danger, cornerRadius = UDim.new(0,6), zIndex = 92})
+
+    restoreBtn.MouseButton1Click:Connect(function()
+        overlay.Visible = true
+    end)
+    cancelBtn.MouseButton1Click:Connect(function()
+        overlay.Visible = false
+    end)
+    confirmBtn.MouseButton1Click:Connect(function()
+        Optimizer.restoreAll()
+        for key, switch in pairs(toggleSwitchRefs) do
+            switch:Set(false, true)
+        end
+        State.profile = "BALANCED"
+        overlay.Visible = false
+        Notifications.push("🔄 Configurações restauradas", "success")
+    end)
+
+    UIFactory.label({
+        parent = page, text = "As configurações originais são salvas automaticamente antes de qualquer otimização ser aplicada, garantindo que você sempre possa reverter com segurança.",
+        size = 12, color = Theme.textDim, wrap = true, uiSize = UDim2.new(1, 0, 0, 50),
+    }).LayoutOrder = 2
+end
+
+-- ============================================================================
+-- 12) NAVEGAÇÃO ENTRE PÁGINAS (com transição suave)
+-- ============================================================================
+local function switchPage(pageName)
+    if State.currentPage == pageName then return end
+
+    local oldPage = pageFrames[State.currentPage]
+    local newPage = pageFrames[pageName]
+
+    navButtons[State.currentPage].BackgroundColor3 = Theme.bgPanel
+    navButtons[pageName].BackgroundColor3 = Theme.accent
+
+    newPage.Visible = true
+    newPage.Position = UDim2.new(0.03, 0, 0, 0)
+    TweenService:Create(newPage, TweenInfo.new(0.18, Enum.EasingStyle.Quad), {Position = UDim2.new(0,0,0,0)}):Play()
+
+    task.delay(0.18, function()
+        if oldPage ~= newPage then
+            oldPage.Visible = false
+        end
+    end)
+
+    State.currentPage = pageName
+end
+
+for pageName, btn in pairs(navButtons) do
+    btn.MouseButton1Click:Connect(function()
+        switchPage(pageName)
+    end)
+end
+
+-- ============================================================================
+-- 13) MINIMIZAR / FECHAR
+-- ============================================================================
+local expandedSize = MainFrame.Size
+MinimizeBtn.MouseButton1Click:Connect(function()
+    State.minimized = not State.minimized
+    local target = State.minimized and UDim2.new(0, 220, 0, 44) or expandedSize
+    TweenService:Create(MainFrame, TweenInfo.new(0.2, Enum.EasingStyle.Quad), {Size = target}):Play()
+    Sidebar.Visible = not State.minimized
+    Content.Visible = not State.minimized
+end)
+
+CloseBtn.MouseButton1Click:Connect(function()
+    ScreenGui.Enabled = false
+end)
+
+-- ============================================================================
+-- 14) ARRASTAR A GUI (drag) — leve, usando InputBegan/Changed apenas
+-- ============================================================================
+do
+    local dragging = false
+    local dragStart, startPos
+
+    TopBar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = MainFrame.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                end
+            end)
+        end
+    end)
+
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            MainFrame.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y
+            )
+        end
+    end)
+end
+
+-- ============================================================================
+-- 15) LOOP PRINCIPAL DE ATUALIZAÇÃO (intervalo fixo — NÃO a cada frame)
+-- ============================================================================
+PerfMonitor.onSecondTick = function()
+    refreshPing()
+    refreshMemory()
+    countActiveEffects()
+
+    local refs = PerfMonitor.dashboardRefs
+    if refs then
+        refs.fpsVal.Text = tostring(State.fps)
+        refs.fpsAvgVal.Text = tostring(State.fpsAvg)
+        refs.pingVal.Text = State.ping .. " ms"
+        refs.memVal.Text = State.memoryMB .. " MB"
+        refs.statusTitle.Text = "Estado da Otimização: " .. State.optimizationText
+        refs.statusSub.Text = ("Perfil: %s   •   Efeitos ativos: %d"):format(State.profile, State.activeEffects)
+
+        local dotColor = Theme.success
+        if State.fps < 30 then dotColor = Theme.danger
+        elseif State.fps < 45 then dotColor = Theme.warning end
+        refs.dot.BackgroundColor3 = dotColor
+    end
+
+    AutoOptimizer.evaluate()
+end
+
+-- ============================================================================
+-- 16) INICIALIZAÇÃO
+-- ============================================================================
+local function init()
+    Utils.safeCall(Optimizer.captureOriginal)
+    Optimizer.applyPreset("BALANCED")
+    Notifications.push("✅ Loved Filho Painel carregado com sucesso", "success")
+
+    task.wait(0.05)
+    -- Verificação de compatibilidade (avisa se algo não pôde ser aplicado)
+    local ok = pcall(function()
+        return UserSettings():GetService("UserGameSettings").SavedQualityLevel
+    end)
+    if not ok then
+        Notifications.push("⚠️ Algumas opções não estão disponíveis neste ambiente", "warning")
+    end
+end
+
+init()
+
+-- Limpeza ao sair do jogo (evita leaks de referências)
+Players.PlayerRemoving:Connect(function(plr)
+    if plr == LocalPlayer then
+        Utils.safeCall(Optimizer.restoreAll)
+    end
+end)
+
